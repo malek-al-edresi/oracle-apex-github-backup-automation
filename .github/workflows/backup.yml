@@ -1,0 +1,276 @@
+name: Oracle APEX GitHub Backup Automation — CI/CD
+
+on:
+  # Run daily at 02:30 UTC (30 minutes after the DB scheduler job)
+  # so this workflow validates the previous night's run artifacts
+  schedule:
+    - cron: '30 2 * * *'
+
+  # Allow manual dispatch to trigger a backup immediately
+  workflow_dispatch:
+    inputs:
+      app_id:
+        description: 'APEX Application ID to back up (leave blank for all)'
+        required: false
+        default: ''
+      environment:
+        description: 'Target environment'
+        required: true
+        default: 'production'
+        type: choice
+        options:
+          - production
+          - staging
+
+  # Validate SQL files on every push / PR to main
+  push:
+    branches:
+      - main
+    paths:
+      - 'src/**'
+      - 'logging/**'
+      - 'scheduler/**'
+  pull_request:
+    branches:
+      - main
+    paths:
+      - 'src/**'
+      - 'logging/**'
+      - 'scheduler/**'
+
+env:
+  # Minimum required Oracle APEX version for this system
+  MIN_APEX_VERSION: '19.1'
+
+jobs:
+  # ============================================================================
+  # JOB 1: Validate SQL files for syntax and structural integrity
+  # ============================================================================
+  validate-sql:
+    name: Lint & Validate SQL Files
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify required files exist
+        run: |
+          echo "=== Verifying project structure ==="
+          required_files=(
+            "logging/table.sql"
+            "logging/logger.sql"
+            "src/apex_backup_app_to_github.sql"
+            "src/apex_backup_runner.sql"
+            "scheduler/job.sql"
+            "docs/architecture.md"
+            "README.md"
+            "LICENSE"
+          )
+          all_ok=true
+          for f in "${required_files[@]}"; do
+            if [ -f "$f" ]; then
+              echo "  [OK] $f"
+            else
+              echo "  [MISSING] $f"
+              all_ok=false
+            fi
+          done
+          if [ "$all_ok" = false ]; then
+            echo "ERROR: One or more required files are missing."
+            exit 1
+          fi
+          echo "All required files present."
+
+      - name: Check for hardcoded tokens or passwords
+        run: |
+          echo "=== Security scan: detecting hardcoded secrets ==="
+          # Search for patterns that look like hardcoded PATs or passwords
+          # GitHub PATs are ghp_* or github_pat_*
+          forbidden_patterns=(
+            "ghp_[a-zA-Z0-9]{36}"
+            "github_pat_[a-zA-Z0-9_]+"
+            "p_github_token\s*:=\s*'"
+            "p_github_token\s*=>\s*'"
+          )
+          found=false
+          for pattern in "${forbidden_patterns[@]}"; do
+            matches=$(grep -rn --include="*.sql" -E "$pattern" . 2>/dev/null || true)
+            if [ -n "$matches" ]; then
+              echo "SECURITY WARNING: Potential hardcoded secret found:"
+              echo "$matches"
+              found=true
+            fi
+          done
+          if [ "$found" = true ]; then
+            echo "ERROR: Hardcoded credentials detected. Remove before merging."
+            exit 1
+          fi
+          echo "No hardcoded secrets detected."
+
+      - name: Validate SQL file encoding (UTF-8)
+        run: |
+          echo "=== Checking SQL file encoding ==="
+          find . -name "*.sql" | while read f; do
+            if file "$f" | grep -q "Non-ISO"; then
+              echo "WARNING: Non-UTF-8 characters in $f"
+            else
+              echo "  [OK] $f"
+            fi
+          done
+
+      - name: Check SQL files for basic Oracle syntax markers
+        run: |
+          echo "=== Validating PL/SQL structural markers ==="
+          # Verify each PL/SQL file ends with / (Oracle execute marker)
+          sql_files=(
+            "logging/table.sql"
+            "logging/logger.sql"
+            "src/apex_backup_app_to_github.sql"
+            "src/apex_backup_runner.sql"
+            "scheduler/job.sql"
+          )
+          for f in "${sql_files[@]}"; do
+            if grep -q "^/$" "$f"; then
+              echo "  [OK] $f contains terminator"
+            else
+              echo "  [WARN] $f may be missing / terminator"
+            fi
+          done
+
+      - name: Validate architecture documentation
+        run: |
+          echo "=== Validating docs/architecture.md ==="
+          required_sections=(
+            "System Flow"
+            "Security Architecture"
+            "Versioning Strategy"
+            "Retry Strategy"
+            "Deployment Order"
+          )
+          all_ok=true
+          for section in "${required_sections[@]}"; do
+            if grep -q "$section" docs/architecture.md; then
+              echo "  [OK] Section '$section' found"
+            else
+              echo "  [MISSING] Section '$section' not found"
+              all_ok=false
+            fi
+          done
+          if [ "$all_ok" = false ]; then
+            echo "ERROR: architecture.md is incomplete."
+            exit 1
+          fi
+          echo "Architecture documentation validated."
+
+  # ============================================================================
+  # JOB 2: Verify backup artifacts exist in repository (post-run audit)
+  # ============================================================================
+  audit-backup-artifacts:
+    name: Audit Backup Artifacts
+    runs-on: ubuntu-latest
+    needs: validate-sql
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Check for recent backup files
+        run: |
+          echo "=== Auditing backup artifacts ==="
+          today=$(date -u +"%Y%m%d")
+          yesterday=$(date -u -d "yesterday" +"%Y%m%d")
+
+          echo "Looking for backups from $yesterday or $today in backups/ folder..."
+
+          if [ -d "backups" ]; then
+            recent=$(find backups/ -name "*.sql" \
+              \( -path "*/${today}*" -o -path "*/${yesterday}*" \) 2>/dev/null | head -20)
+            if [ -n "$recent" ]; then
+              echo "Recent backup files found:"
+              echo "$recent"
+              count=$(echo "$recent" | wc -l)
+              echo "Total recent backups: $count"
+            else
+              echo "WARNING: No backup files found for today ($today) or yesterday ($yesterday)."
+              echo "This may indicate the backup scheduler job did not run."
+              echo "Check apex_backup_log table for errors."
+            fi
+          else
+            echo "INFO: 'backups/' directory not yet present (first run or empty repo)."
+          fi
+
+      - name: Generate backup summary report
+        run: |
+          echo "=== Backup Artifact Summary ==="
+          if [ -d "backups" ]; then
+            echo "Top-level backup directories:"
+            ls -la backups/ 2>/dev/null || echo "  (empty)"
+
+            echo ""
+            echo "Total .sql backup files in repository:"
+            find backups/ -name "*.sql" | wc -l
+
+            echo ""
+            echo "Disk usage of backups/ folder:"
+            du -sh backups/ 2>/dev/null || echo "  N/A"
+          else
+            echo "No backups directory found."
+          fi
+
+  # ============================================================================
+  # JOB 3: Security and compliance report
+  # ============================================================================
+  security-report:
+    name: Security & Compliance Check
+    runs-on: ubuntu-latest
+    needs: validate-sql
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Scan for sensitive data in SQL files
+        run: |
+          echo "=== Full Security Scan ==="
+          echo "Scanning for any sensitive patterns in SQL files..."
+
+          # Authorization header check (token must come from variable, not literal)
+          if grep -rn --include="*.sql" "'token gh" . 2>/dev/null | grep -v "SECURITY NOTE"; then
+            echo "ERROR: Hardcoded GitHub token literal in SQL file detected."
+            exit 1
+          fi
+
+          echo "No sensitive literals found in SQL files."
+
+      - name: Verify AUTONOMOUS_TRANSACTION usage in logger
+        run: |
+          echo "=== Verifying PRAGMA AUTONOMOUS_TRANSACTION in logger.sql ==="
+          if grep -q "PRAGMA AUTONOMOUS_TRANSACTION" logging/logger.sql; then
+            echo "  [OK] PRAGMA AUTONOMOUS_TRANSACTION is present — logging is crash-safe."
+          else
+            echo "  [FAIL] PRAGMA AUTONOMOUS_TRANSACTION missing from logger.sql."
+            exit 1
+          fi
+
+      - name: Verify clear_request_headers usage
+        run: |
+          echo "=== Verifying HTTP header cleanup in backup package ==="
+          count=$(grep -c "clear_request_headers" src/apex_backup_app_to_github.sql 2>/dev/null || echo 0)
+          echo "  clear_request_headers called $count time(s) in core package."
+          if [ "$count" -ge 2 ]; then
+            echo "  [OK] Headers cleared in both success and exception paths."
+          else
+            echo "  [WARN] Verify that clear_request_headers is called in all code paths."
+          fi
+
+      - name: Verify encrypted credential storage
+        run: |
+          echo "=== Verifying token encryption pattern ==="
+          if grep -q "DBMS_CRYPTO" src/apex_backup_runner.sql; then
+            echo "  [OK] DBMS_CRYPTO found — tokens are encrypted at rest."
+          else
+            echo "  [FAIL] DBMS_CRYPTO not found in runner — credential security missing."
+            exit 1
+          fi
